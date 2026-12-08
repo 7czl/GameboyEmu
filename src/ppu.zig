@@ -252,13 +252,19 @@ pub const Ppu = struct {
         // blank scanline (no sprites, SCX=0, no window).
         self.drawing_penalty = 5;
     }
+    // TODO(ppu-sprite-timing): replace the fixed 6-dot fetch with the full
+    // sprite pipeline model: 6-dot fetch core + one alignment penalty per
+    // 8-pixel bucket (X=0 is an 11-dot fetch). This is required to pass
+    // Mooneye's intr_2_mode0_timing_sprites test.
     fn check_sprite_at(self: *Ppu, screen_x: u8) ?u8 {
         if (self.lcdc & 0x02 == 0) return null;
         const sx: i16 = @intCast(screen_x);
         for (0..self.sprite_count) |i| {
             const sprite_x = self.scanline_sprites[i].x;
             if (sprite_x == sx) return @intCast(i);
-            if (sx == 0 and sprite_x < 0 and sprite_x > -8) return @intCast(i);
+            // Sprites at OAM X=0..7 are partially (or fully, for X=0) off the
+            // left edge but still incur a fetch penalty on hardware.
+            if (sx == 0 and sprite_x >= -8 and sprite_x < 0) return @intCast(i);
         }
         return null;
     }
