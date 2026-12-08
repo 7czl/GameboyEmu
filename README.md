@@ -115,11 +115,26 @@ src/
 
 ## Test ROMs
 
-Passes Blargg's cpu_instrs test suite.
+Passes Blargg's CPU, timing, sound, and OAM bug test suites.
+
+The test runner builds with `ReleaseFast` and runs the full Blargg suite in
+headless mode:
 
 ```bash
-zig build run -- --headless --max-cycles 500000000 gb-test-roms/cpu_instrs/cpu_instrs.gb
+git submodule update --init --recursive
+./tools/run-test-roms.sh
 ```
+
+Useful options:
+
+```bash
+./tools/run-test-roms.sh --all          # also run individual cpu_instrs ROMs
+./tools/run-test-roms.sh --no-build     # reuse zig-out/bin/gbemu
+./tools/run-test-roms.sh --optimize Debug
+```
+
+Logs are written to `zig-out/test-logs/`. CI runs the same script on every
+push and pull request.
 
 ## License
 

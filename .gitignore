@@ -12,3 +12,5 @@ roms/
 mooneye-tests
 .Ds_store
 game-boy-test-roms-v5.1/
+# Keep the test ROM runner (the blanket *.sh ignore above is for local scripts)
+!tools/run-test-roms.sh
