@@ -19,13 +19,13 @@ pub const Mbc = union(MbcType) {
     mbc5: Mbc5,
 
     /// Detect MBC type from cartridge type byte at ROM offset 0x147
-    pub fn from_cartridge_type(cart_type: u8, rom_size: usize, now_ts: i64) Mbc {
+    pub fn from_cartridge_type(cart_type: u8, rom: []const u8, now_ts: i64) Mbc {
         return switch (cart_type) {
             0x00, 0x08, 0x09 => .{ .none = NoMbc.init() },
-            0x01, 0x02, 0x03 => .{ .mbc1 = Mbc1.init(rom_size) },
-            0x05, 0x06 => .{ .mbc2 = Mbc2.init(rom_size) },
-            0x0F, 0x10, 0x11, 0x12, 0x13 => .{ .mbc3 = Mbc3.init(rom_size, now_ts) },
-            0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E => .{ .mbc5 = Mbc5.init(rom_size) },
+            0x01, 0x02, 0x03 => .{ .mbc1 = Mbc1.init(rom) },
+            0x05, 0x06 => .{ .mbc2 = Mbc2.init(rom.len) },
+            0x0F, 0x10, 0x11, 0x12, 0x13 => .{ .mbc3 = Mbc3.init(rom.len, now_ts) },
+            0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E => .{ .mbc5 = Mbc5.init(rom.len) },
             else => {
                 std.log.warn("Unknown cartridge type 0x{X:0>2}, falling back to NoMbc", .{cart_type});
                 return .{ .none = NoMbc.init() };
@@ -185,34 +185,78 @@ const Mbc1 = struct {
     ram_enabled: bool = false,
     banking_mode: u1 = 0, // 0 = ROM mode, 1 = RAM mode
     rom_bank_count: u16,
+    ram_bank_count: u16,
     multicart: bool = false, // true for multicart ROMs (1MB MBC1)
     ram: [4 * 8192]u8 = @splat(0), // 4 banks × 8KB
 
-    pub fn init(rom_size: usize) Mbc1 {
-        const bank_count: u16 = @intCast(@max(2, rom_size / 0x4000));
-        // Detect multicart: MBC1 with exactly 1MB (64 banks) ROM.
-        // Real multicarts use a different wiring where the upper 2 bits
-        // select a 256KB sub-game instead of extending the bank number.
-        const is_multicart = (bank_count == 64);
-        return Mbc1{ .rom_bank_count = bank_count, .multicart = is_multicart };
+    const NINTENDO_LOGO = [48]u8{
+        0xCE, 0xED, 0x66, 0x66, 0xCC, 0x0D, 0x00, 0x0B,
+        0x03, 0x73, 0x00, 0x83, 0x00, 0x0C, 0x00, 0x0D,
+        0x00, 0x08, 0x11, 0x1F, 0x88, 0x89, 0x00, 0x0E,
+        0xDC, 0xCC, 0x6E, 0xE6, 0xDD, 0xDD, 0xD9, 0x99,
+        0xBB, 0xBB, 0x67, 0x63, 0x6E, 0x0E, 0xEC, 0xCC,
+        0xDD, 0xDC, 0x99, 0x9F, 0xBB, 0xB9, 0x33, 0x3E,
+    };
+
+    fn headerChecksum(rom: []const u8) u8 {
+        var checksum: u8 = 0;
+        var i: usize = 0x134;
+        while (i <= 0x14C) : (i += 1) {
+            checksum -%= rom[i] +% 1;
+        }
+        return checksum;
     }
 
-    /// Number of bits used for the lower ROM bank register.
-    /// Standard MBC1: 5 bits (banks 0-31 per sub-bank).
-    /// Multicart: 4 bits (banks 0-15 per sub-game).
+    /// MBC1 multicarts cannot be detected from the header alone. Use the
+    /// common heuristic: a 1MB ROM where every bank contains a valid
+    /// Nintendo logo and header checksum.
+    fn looksLikeMulticart(rom: []const u8) bool {
+        if (rom.len != 64 * 0x4000) return false;
+        if (rom.len < 0x150) return false;
+        var bank: usize = 0;
+        while (bank < 64) : (bank += 1) {
+            const base = bank * 0x4000;
+            if (!std.mem.eql(u8, rom[base + 0x104 .. base + 0x134], &NINTENDO_LOGO)) {
+                return false;
+            }
+            if (headerChecksum(rom[base..]) != rom[base + 0x14D]) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    pub fn init(rom: []const u8) Mbc1 {
+        const bank_count: u16 = @intCast(@max(2, rom.len / 0x4000));
+        const ram_size_code = if (rom.len > 0x149) rom[0x149] else 0;
+        // MBC1 can address at most four 8KB RAM banks (32KB total).
+        const ram_banks: u16 = switch (ram_size_code) {
+            // Some homebrew/test ROMs use MBC1 RAM without declaring it in
+            // the header. Preserve the old 32KB fallback for those.
+            0 => 4,
+            1, 2 => 1,
+            3, 4, 5 => 4,
+            else => 4,
+        };
+        return Mbc1{
+            .rom_bank_count = bank_count,
+            .ram_bank_count = ram_banks,
+            .multicart = looksLikeMulticart(rom),
+        };
+    }
+
+    /// Number of bits used by the upper ROM bank register.
+    /// Standard MBC1: 5 bits (banks 0-31 per 512KB block).
+    /// Multicart: 4 bits (16 banks per 256KB sub-game).
     fn romBankBits(self: *const Mbc1) u5 {
         return if (self.multicart) 4 else 5;
-    }
-
-    fn romBankMask(self: *const Mbc1) u8 {
-        return if (self.multicart) 0x0F else 0x1F;
     }
 
     pub fn read_rom(self: *Mbc1, rom: []const u8, address: u16) u8 {
         switch (address) {
             0x0000...0x3FFF => {
                 if (self.banking_mode == 1) {
-                    // In mode 1, bank 0 area uses upper bits to select sub-bank
+                    // In mode 1, the upper bits also select the bank at $0000.
                     const shift = self.romBankBits();
                     const bank: u32 = (@as(u32, self.ram_bank) << shift) % self.rom_bank_count;
                     const offset = bank * 0x4000 + address;
@@ -223,17 +267,14 @@ const Mbc1 = struct {
             },
             0x4000...0x7FFF => {
                 const shift = self.romBankBits();
-                const mask = self.romBankMask();
-                const low_bank: u8 = self.rom_bank & mask;
-                // In multicart mode 0, upper bits (ram_bank) don't affect $4000 area.
-                // In standard MBC1, upper bits always apply to $4000.
-                const upper: u32 = if (self.multicart and self.banking_mode == 0)
-                    0
+                // Multicart wiring only uses the lower four bits of the
+                // 5-bit bank register; bit 4 is dropped.
+                const low_bank: u32 = if (self.multicart)
+                    self.rom_bank & 0x0F
                 else
-                    @as(u32, self.ram_bank) << shift;
-                var bank: u32 = @as(u32, low_bank) | upper;
-                // Bank 0 → 1 fix: only when the full composed bank is 0
-                if (bank == 0) bank = 1;
+                    self.rom_bank;
+                const upper: u32 = @as(u32, self.ram_bank) << shift;
+                var bank = upper | low_bank;
                 bank %= self.rom_bank_count;
                 const offset = bank * 0x4000 + (address - 0x4000);
                 if (offset < rom.len) return rom[offset];
@@ -244,8 +285,11 @@ const Mbc1 = struct {
     }
 
     pub fn read_ram(self: *Mbc1, address: u16) u8 {
-        if (!self.ram_enabled) return 0xFF;
-        const bank: u16 = if (self.banking_mode == 1) self.ram_bank else 0;
+        if (!self.ram_enabled or self.ram_bank_count == 0) return 0xFF;
+        const bank: u16 = if (self.banking_mode == 1)
+            self.ram_bank % self.ram_bank_count
+        else
+            0;
         const offset = @as(u32, bank) * 0x2000 + (address - 0xA000);
         if (offset < self.ram.len) return self.ram[offset];
         return 0xFF;
@@ -257,9 +301,8 @@ const Mbc1 = struct {
                 self.ram_enabled = (value & 0x0F) == 0x0A;
             },
             0x2000...0x3FFF => {
-                // ROM bank number (lower 5 bits for standard, 4 for multicart)
-                const mask = self.romBankMask();
-                var bank = value & mask;
+                // The bank register is always 5 bits; zero maps to one.
+                var bank = value & 0x1F;
                 if (bank == 0) bank = 1;
                 self.rom_bank = bank;
             },
@@ -274,8 +317,11 @@ const Mbc1 = struct {
     }
 
     pub fn write_ram(self: *Mbc1, address: u16, value: u8) void {
-        if (!self.ram_enabled) return;
-        const bank: u16 = if (self.banking_mode == 1) self.ram_bank else 0;
+        if (!self.ram_enabled or self.ram_bank_count == 0) return;
+        const bank: u16 = if (self.banking_mode == 1)
+            self.ram_bank % self.ram_bank_count
+        else
+            0;
         const offset = @as(u32, bank) * 0x2000 + (address - 0xA000);
         if (offset < self.ram.len) self.ram[offset] = value;
     }

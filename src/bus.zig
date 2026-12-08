@@ -20,7 +20,7 @@ pub const Bus = struct {
     apu: *Apu,
     mbc: Mbc,
     joypad: *Joypad,
-    joypad_select: u8 = 0x30,
+    joypad_select: u8 = 0x00,
     oam: [160]u8,
     io_registers: [128]u8,
     hram: [127]u8,
@@ -72,7 +72,7 @@ pub const Bus = struct {
 
     pub fn init(io: std.Io, rom: []const u8, boot_rom: []const u8, timer_ptr: *Timer, ppu_ptr: *Ppu, joypad_ptr: *Joypad, apu_ptr: *Apu, force_dmg: bool) Bus {
         const cart_type = if (rom.len > 0x147) rom[0x147] else 0;
-        const mbc = Mbc.from_cartridge_type(cart_type, rom.len, std.Io.Clock.real.now(io).toSeconds());
+        const mbc = Mbc.from_cartridge_type(cart_type, rom, std.Io.Clock.real.now(io).toSeconds());
         std.log.info("MBC: cartridge type=0x{X:0>2}, using {s}", .{
             cart_type,
             switch (mbc) {
@@ -134,7 +134,7 @@ pub const Bus = struct {
         if (address >= 0xFE00 and address <= 0xFEFF and self.ppu.enabled) {
             const mode = @backingInt(self.ppu.mode);
             var blocked = mode == 2 or mode == 3;
-            // Early OAM lock: 4 dots before scanline boundary.
+            // Early OAM lock: 4 dots before the scanline boundary.
             if ((mode == 0 or mode == 1) and self.ppu.cycle_counter >= 452) {
                 if (mode == 0 and self.ppu.ly < 144) blocked = true;
                 if (mode == 1 and self.ppu.ly == 0) blocked = true;
@@ -272,14 +272,17 @@ pub const Bus = struct {
         // accessed by the PPU.
         if (address >= 0xFE00 and address <= 0xFEFF and self.ppu.enabled) {
             const mode = @backingInt(self.ppu.mode);
-            var blocked = mode == 2 or mode == 3;
-            if ((mode == 0 or mode == 1) and self.ppu.cycle_counter >= 452) {
-                if (mode == 0 and self.ppu.ly < 144) blocked = true;
-                if (mode == 1 and self.ppu.ly == 0) blocked = true;
-            }
-            if (blocked) {
+            if (mode == 3) {
                 self.oam_bug_write_trigger();
                 return;
+            }
+            if (mode == 2) {
+                // DMG allows OAM writes in the last four dots of OAM scan.
+                // CGB locks OAM for the whole scan.
+                if (self.cgb_mode or self.ppu.cycle_counter < 76) {
+                    self.oam_bug_write_trigger();
+                    return;
+                }
             }
         }
         // PPU blocks VRAM writes during mode 3 (Drawing)
