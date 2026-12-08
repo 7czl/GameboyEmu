@@ -133,8 +133,18 @@ Useful options:
 ./tools/run-test-roms.sh --optimize Debug
 ```
 
-Logs are written to `zig-out/test-logs/`. CI runs the same script on every
-push and pull request.
+The Mooneye acceptance and emulator-only suites are also wired up:
+
+```bash
+./tools/run-mooneye-tests.sh
+```
+
+The prebuilt ROM archive is downloaded once into `mooneye-tests/` (ignored by
+git). Known failures are tracked in `tools/mooneye-known-failures.txt`; CI
+fails only when a test outside that list regresses.
+
+Logs are written to `zig-out/test-logs/` and `zig-out/mooneye-logs/`. CI runs
+the same scripts on every push and pull request.
 
 ## License
 

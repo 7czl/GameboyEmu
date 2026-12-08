@@ -1,0 +1,26 @@
+# Mooneye tests that currently fail on gbemu.
+#
+# The runner compares results against this list and fails only when a test
+# outside this list fails. Remove entries as fixes land. The comments are
+# for humans; the runner only reads the path before any '#'.
+#
+# Boot state / model-specific tests
+acceptance/boot_div-S.gb                 # SGB boot DIV (SGB not emulated)
+acceptance/boot_div-dmg0.gb              # DMG0 boot DIV
+acceptance/boot_div2-S.gb                # SGB boot DIV
+acceptance/boot_hwio-S.gb                # SGB post-boot IO
+acceptance/boot_hwio-dmg0.gb             # DMG0 post-boot IO
+acceptance/boot_hwio-dmgABCmgb.gb        # post-boot IO values differ
+acceptance/boot_regs-dmg0.gb             # DMG0 boot register state
+acceptance/boot_regs-mgb.gb              # MGB model not emulated
+acceptance/boot_regs-sgb.gb              # SGB model not emulated
+acceptance/boot_regs-sgb2.gb             # SGB2 model not emulated
+#
+# PPU timing gaps
+acceptance/ppu/intr_2_mode0_timing_sprites.gb
+acceptance/ppu/lcdon_write_timing-GS.gb
+#
+# MBC1 sizing / multicart gaps
+emulator-only/mbc1/multicart_rom_8Mb.gb  # multicart detection not implemented
+emulator-only/mbc1/ram_64kb.gb           # MBC1 RAM bank sizing not modelled
+emulator-only/mbc1/rom_8Mb.gb            # 1MB MBC1 wrongly treated as multicart

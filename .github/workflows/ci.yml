@@ -39,10 +39,15 @@ jobs:
       - name: Run test ROMs
         run: ./tools/run-test-roms.sh
 
-      - name: Upload test ROM logs
+      - name: Run Mooneye tests
+        run: ./tools/run-mooneye-tests.sh
+
+      - name: Upload test logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: test-rom-logs
-          path: zig-out/test-logs
+          name: test-logs
+          path: |
+            zig-out/test-logs
+            zig-out/mooneye-logs
           if-no-files-found: ignore

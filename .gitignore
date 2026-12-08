@@ -14,3 +14,4 @@ mooneye-tests
 game-boy-test-roms-v5.1/
 # Keep the test ROM runner (the blanket *.sh ignore above is for local scripts)
 !tools/run-test-roms.sh
+!tools/run-mooneye-tests.sh
