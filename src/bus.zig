@@ -128,20 +128,20 @@ pub const Bus = struct {
         if (self.oam_dma_bus_conflict and address >= 0xFE00 and address <= 0xFE9F) {
             return 0xFF;
         }
-        // PPU blocks OAM access during mode 2 (OAM scan) and mode 3 (Drawing)
-        // Also blocks OAM 4 dots before scanline boundary (cc >= 452 in HBlank/VBlank)
-        // when the next mode will be OAM scan — this is the "early OAM lock".
-        if (address >= 0xFE00 and address <= 0xFE9F and self.ppu.enabled) {
+        // PPU blocks OAM access during mode 2 (OAM scan) and mode 3 (Drawing).
+        // On DMG, a blocked read also corrupts the OAM row currently being
+        // accessed by the PPU.
+        if (address >= 0xFE00 and address <= 0xFEFF and self.ppu.enabled) {
             const mode = @backingInt(self.ppu.mode);
-            if (mode == 2 or mode == 3) {
-                return 0xFF;
-            }
-            // Early OAM lock: 4 dots before scanline boundary
+            var blocked = mode == 2 or mode == 3;
+            // Early OAM lock: 4 dots before scanline boundary.
             if ((mode == 0 or mode == 1) and self.ppu.cycle_counter >= 452) {
-                // In HBlank: next mode is OAM scan (if ly < 144) or VBlank
-                // In VBlank on last line: next mode is OAM scan for line 0
-                if (mode == 0 and self.ppu.ly < 144) return 0xFF;
-                if (mode == 1 and self.ppu.ly == 0) return 0xFF;
+                if (mode == 0 and self.ppu.ly < 144) blocked = true;
+                if (mode == 1 and self.ppu.ly == 0) blocked = true;
+            }
+            if (blocked) {
+                self.oam_bug_read_trigger();
+                return 0xFF;
             }
         }
         // PPU blocks VRAM access during mode 3 (Drawing)
@@ -267,12 +267,20 @@ pub const Bus = struct {
         if (self.oam_dma_bus_conflict and address >= 0xFE00 and address <= 0xFE9F) {
             return;
         }
-        // PPU blocks OAM writes during mode 2 (OAM scan) and mode 3 (Drawing)
-        // Exception: OAM writes succeed in the last 4 dots of mode 2 (cc >= 76)
-        if (address >= 0xFE00 and address <= 0xFE9F and self.ppu.enabled) {
+        // PPU blocks OAM writes during mode 2 (OAM scan) and mode 3 (Drawing).
+        // On DMG, a blocked write corrupts the OAM row currently being
+        // accessed by the PPU.
+        if (address >= 0xFE00 and address <= 0xFEFF and self.ppu.enabled) {
             const mode = @backingInt(self.ppu.mode);
-            if (mode == 3) return;
-            if (mode == 2 and self.ppu.cycle_counter < 76) return;
+            var blocked = mode == 2 or mode == 3;
+            if ((mode == 0 or mode == 1) and self.ppu.cycle_counter >= 452) {
+                if (mode == 0 and self.ppu.ly < 144) blocked = true;
+                if (mode == 1 and self.ppu.ly == 0) blocked = true;
+            }
+            if (blocked) {
+                self.oam_bug_write_trigger();
+                return;
+            }
         }
         // PPU blocks VRAM writes during mode 3 (Drawing)
         if (address >= 0x8000 and address <= 0x9FFF and self.ppu.enabled) {
@@ -289,8 +297,18 @@ pub const Bus = struct {
             0xD000...0xDFFF => self.wram[self.wram_bank][address - 0xD000] = value,
             0xE000...0xEFFF => self.wram[0][address - 0xE000] = value,
             0xF000...0xFDFF => self.wram[self.wram_bank][address - 0xF000] = value,
-            0xFE00...0xFE9F => self.oam[address - 0xFE00] = value,
-            0xFEA0...0xFEFF => {},
+            0xFE00...0xFE9F => {
+                if (self.cgb_mode) {
+                    self.oam[address - 0xFE00] = value;
+                } else {
+                    self.oam_direct_write(address, value);
+                }
+            },
+            0xFEA0...0xFEFF => {
+                if (!self.cgb_mode and self.ppu.oam_bug_row == 0) {
+                    self.oam[address & 0x07] = value;
+                }
+            },
             0xFF80...0xFFFE => self.hram[address - 0xFF80] = value,
             0xFFFF => self.interrupt_enable_register = value,
             0xFF00...0xFF7F => {
@@ -660,140 +678,202 @@ pub const Bus = struct {
     }
 
     // --- DMG OAM Corruption Bug ---
-    // On DMG hardware, certain 16-bit register operations touching the OAM
-    // range ($FE00-$FEFF) during PPU mode 2 (OAM scan) corrupt OAM data.
-    // CGB/AGB hardware is not affected.
+    // Ported from SameBoy's Core/memory.c. On DMG, OAM accesses while the
+    // PPU is scanning sprites corrupt the row currently being accessed.
+    // Objects 0 and 1 (row 0x00) are never affected.
 
-    /// Read a 16-bit word from OAM at the given byte offset.
     fn oam_read_word(self: *Bus, offset: usize) u16 {
         return @as(u16, self.oam[offset + 1]) << 8 | self.oam[offset];
     }
 
-    /// Write a 16-bit word to OAM at the given byte offset.
     fn oam_write_word(self: *Bus, offset: usize, val: u16) void {
         self.oam[offset] = @truncate(val);
         self.oam[offset + 1] = @truncate(val >> 8);
     }
 
-    /// Returns the OAM row (0-19) currently being accessed by the PPU,
-    /// or null if the PPU is not in OAM scan mode.
-    fn oam_scan_row(self: *Bus) ?usize {
-        if (!self.ppu.enabled) return null;
-        if (self.ppu.mode != .OAMScan) return null;
-        if (self.ppu.cycle_counter > 79) return null;
-        // PPU reads one OAM row per M-cycle (4 T-cycles).
-        // cycle_counter 0-3 = row 0, 4-7 = row 1, etc.
-        return @as(usize, @intCast(self.ppu.cycle_counter)) / 4;
+    fn oam_glitch(a: u16, b: u16, c: u16) u16 {
+        return ((a ^ c) & (b ^ c)) ^ c;
     }
 
-    /// Apply write corruption to the given OAM row.
-    /// row[0] = ((a ^ c) & (b ^ c)) ^ c; row[1..3] copied from preceding row.
-    fn oam_write_corruption(self: *Bus, row: usize) void {
-        if (row == 0) return; // first row (sprites 1&2) unaffected
-        const cur = row * 8;
-        const prev = (row - 1) * 8;
-        const a = self.oam_read_word(cur);
-        const b = self.oam_read_word(prev);
-        const c = self.oam_read_word(prev + 4);
-        self.oam_write_word(cur, ((a ^ c) & (b ^ c)) ^ c);
-        // Copy last 3 words from preceding row
-        self.oam_write_word(cur + 2, self.oam_read_word(prev + 2));
-        self.oam_write_word(cur + 4, self.oam_read_word(prev + 4));
-        self.oam_write_word(cur + 6, self.oam_read_word(prev + 6));
+    fn oam_glitch_read(a: u16, b: u16, c: u16) u16 {
+        return b | (a & c);
     }
 
-    /// Apply read corruption to the given OAM row.
-    /// row[0] = b | (a & c); row[1..3] copied from preceding row.
-    fn oam_read_corruption(self: *Bus, row: usize) void {
-        if (row == 0) return;
-        const cur = row * 8;
-        const prev = (row - 1) * 8;
-        const a = self.oam_read_word(cur);
-        const b = self.oam_read_word(prev);
-        const c = self.oam_read_word(prev + 4);
-        self.oam_write_word(cur, b | (a & c));
-        self.oam_write_word(cur + 2, self.oam_read_word(prev + 2));
-        self.oam_write_word(cur + 4, self.oam_read_word(prev + 4));
-        self.oam_write_word(cur + 6, self.oam_read_word(prev + 6));
+    fn oam_glitch_read_secondary(a: u16, b: u16, c: u16, d: u16) u16 {
+        return (b & (a | c | d)) | (a & c & d);
     }
 
-    /// Apply the "read during increase/decrease" corruption pattern.
-    /// This is the complex pattern triggered by INC/DEC rr when rr is in OAM.
-    fn oam_inc_dec_corruption(self: *Bus, row: usize) void {
-        // Complex corruption only for rows 4-18 (not first four, not last)
-        if (row >= 4 and row < 19) {
-            const cur = row * 8;
-            const prev = (row - 1) * 8;
-            const prev2 = (row - 2) * 8;
-            const a = self.oam_read_word(prev2); // two rows before
-            const b = self.oam_read_word(prev); // preceding row (being corrupted)
-            const c = self.oam_read_word(cur); // current row
-            const d = self.oam_read_word(prev + 4); // third word of preceding row
-            self.oam_write_word(prev, (b & (a | c | d)) | (a & c & d));
-            // Copy preceding row (after corruption) to current row and two rows before
-            var i: usize = 0;
-            while (i < 8) : (i += 2) {
-                const val = self.oam_read_word(prev + i);
-                self.oam_write_word(cur + i, val);
-                self.oam_write_word(prev2 + i, val);
-            }
+    fn oam_glitch_tertiary_1(a: u16, b: u16, c: u16, d: u16, e: u16) u16 {
+        return c | (a & b & d & e);
+    }
+
+    fn oam_glitch_tertiary_2(a: u16, b: u16, c: u16, d: u16, e: u16) u16 {
+        return (c & (a | b | d | e)) | (a & b & d & e);
+    }
+
+    fn oam_glitch_tertiary_3(a: u16, b: u16, c: u16, d: u16, e: u16) u16 {
+        return (c & (a | b | d | e)) | (b & d & e);
+    }
+
+    fn oam_glitch_quaternary_dmg(
+        a: u16,
+        b: u16,
+        c: u16,
+        d: u16,
+        e: u16,
+        f: u16,
+        g: u16,
+        h: u16,
+    ) u16 {
+        _ = a;
+        return (e & (h | g | (~d & f) | c | b)) | (c & g & h);
+    }
+
+    /// Row currently being accessed by the PPU, or null if no corruption can
+    /// happen. Rows 0x08..0x98 are the 19 sprite-pair rows after objects 0/1.
+    fn oam_bug_row(self: *Bus) ?usize {
+        if (self.cgb_mode) return null;
+        const row = self.ppu.oam_bug_row;
+        if (row == 0xFF or row < 8 or row > 0x98) return null;
+        return row;
+    }
+
+    fn oam_copy_row(self: *Bus, dst: usize, src: usize) void {
+        if (dst + 8 > 0xA0 or src + 8 > 0xA0) return;
+        var i: usize = 0;
+        while (i < 8) : (i += 1) {
+            self.oam[dst + i] = self.oam[src + i];
         }
-        // Always apply normal read corruption (rows 1+)
+    }
+
+    fn oam_copy_row_from_previous(self: *Bus, row: usize) void {
+        if (row < 8) return;
+        self.oam_copy_row(row, row - 8);
+    }
+
+    /// Copy corruption used when OAM is written during sprite scan.
+    fn oam_write_corruption(self: *Bus, row: usize) void {
+        const word = oam_glitch(
+            self.oam_read_word(row),
+            self.oam_read_word(row - 8),
+            self.oam_read_word(row - 4),
+        );
+        self.oam_write_word(row, word);
+        if (row + 8 > 0xA0) return;
+        var i: usize = 2;
+        while (i < 8) : (i += 1) {
+            self.oam[row + i] = self.oam[row - 8 + i];
+        }
+    }
+
+    /// Read corruption used when OAM is read during sprite scan.
+    fn oam_read_corruption(self: *Bus, row: usize) void {
+        if ((row & 0x18) == 0x10) {
+            self.oam_write_word(row - 8, oam_glitch_read_secondary(
+                self.oam_read_word(row - 16),
+                self.oam_read_word(row - 8),
+                self.oam_read_word(row),
+                self.oam_read_word(row - 4),
+            ));
+            self.oam_copy_row(row - 16, row - 8);
+        } else if ((row & 0x18) == 0x00) {
+            // This case is highly model/instance-specific. Use the common
+            // DMG behaviour implemented by SameBoy.
+            const a = self.oam_read_word(row);
+            const b = self.oam_read_word(row - 4);
+            const c = self.oam_read_word(row - 8);
+            const d = self.oam_read_word(row - 16);
+            const e = self.oam_read_word(row - 32);
+            if (row == 0x40) {
+                const f = self.oam_read_word(row - 6);
+                const g = self.oam_read_word(row - 14);
+                self.oam_write_word(row - 8, oam_glitch_quaternary_dmg(
+                    self.oam_read_word(0),
+                    a,
+                    b,
+                    f,
+                    c,
+                    g,
+                    d,
+                    e,
+                ));
+            } else if (row == 0x20) {
+                self.oam_write_word(row - 8, oam_glitch_tertiary_2(a, b, c, d, e));
+            } else if (row == 0x60) {
+                self.oam_write_word(row - 8, oam_glitch_tertiary_3(a, b, c, d, e));
+            } else {
+                self.oam_write_word(row - 8, oam_glitch_tertiary_1(a, b, c, d, e));
+            }
+            self.oam_copy_row(row - 16, row - 8);
+            if (row >= 32) self.oam_copy_row(row - 32, row - 8);
+        } else {
+            const val = oam_glitch_read(
+                self.oam_read_word(row),
+                self.oam_read_word(row - 8),
+                self.oam_read_word(row - 4),
+            );
+            self.oam_write_word(row, val);
+            self.oam_write_word(row - 8, val);
+        }
+
+        self.oam_copy_row_from_previous(row);
+        if (row == 0x80) {
+            @memcpy(self.oam[0..8], self.oam[0x80..0x88]);
+        }
+    }
+
+    /// Triggered by any blocked OAM read (mode 2 or 3) on DMG.
+    pub fn oam_bug_read_trigger(self: *Bus) void {
+        const row = self.oam_bug_row() orelse return;
         self.oam_read_corruption(row);
     }
 
-    /// Called by CPU for INC rr / DEC rr when rr is in OAM range.
-    /// "Write During Increase/Decrease" — behaves like a single write corruption.
+    /// Triggered by any blocked OAM write (mode 2 or 3) on DMG.
+    pub fn oam_bug_write_trigger(self: *Bus) void {
+        const row = self.oam_bug_row() orelse return;
+        self.oam_write_corruption(row);
+    }
+
+    /// Called by CPU for INC rr / DEC rr / INC SP / DEC SP.
+    /// The 16-bit increment/decrement itself corrupts OAM on DMG.
     pub fn oam_bug_inc_dec(self: *Bus, addr: u16) void {
         if (self.cgb_mode) return;
         if (addr < 0xFE00 or addr > 0xFEFF) return;
-        const row = self.oam_scan_row() orelse return;
+        const row = self.oam_bug_row() orelse return;
         self.oam_write_corruption(row);
     }
 
-    /// Called by CPU for ld a,[hli] / ld a,[hld] when HL is in OAM range.
-    /// "Read During Increase/Decrease" — the read from OAM triggers read
-    /// corruption, and the HL increment/decrement triggers write corruption.
-    pub fn oam_bug_read_inc_dec(self: *Bus, addr: u16) void {
-        if (self.cgb_mode) return;
-        if (addr < 0xFE00 or addr > 0xFEFF) return;
-        const row = self.oam_scan_row() orelse return;
-        self.oam_write_corruption(row);
-        self.oam_read_corruption(row);
-    }
-
-    /// Called by CPU for POP rr: each byte read involves a read + SP increment
-    /// in the same M-cycle, similar to LDI/LDD. This triggers the complex
-    /// "read during increase" corruption pattern.
-    pub fn oam_bug_pop(self: *Bus, addr: u16) void {
-        if (self.cgb_mode) return;
-        if (addr < 0xFE00 or addr > 0xFEFF) return;
-        const row = self.oam_scan_row() orelse return;
-        self.oam_inc_dec_corruption(row);
-    }
-
-    /// Called by CPU for PUSH rr / CALL / RST when SP is in OAM range.
-    /// Triggers effectively 3 write corruptions (4 total but one overlaps).
-    pub fn oam_bug_push(self: *Bus, addr: u16) void {
-        if (self.cgb_mode) return;
-        if (addr < 0xFE00 or addr > 0xFEFF) return;
-        const row = self.oam_scan_row() orelse return;
-        self.oam_write_corruption(row);
-        self.oam_write_corruption(row);
-        self.oam_write_corruption(row);
-    }
-
-    /// Called by CPU when OAM is read during mode 2. DMG only.
-    pub fn oam_bug_read(self: *Bus) void {
-        if (self.cgb_mode) return;
-        const row = self.oam_scan_row() orelse return;
-        self.oam_read_corruption(row);
-    }
-
-    /// Called by CPU when OAM is written during mode 2. DMG only.
-    pub fn oam_bug_write(self: *Bus) void {
-        if (self.cgb_mode) return;
-        const row = self.oam_scan_row() orelse return;
-        self.oam_write_corruption(row);
+    /// Direct OAM write corruption when OAM is not blocked but the PPU has
+    /// just finished/started its scan (accessed row 0 or 0xA0).
+    fn oam_direct_write(self: *Bus, address: u16, value: u8) void {
+        const offset = address & 0x00FF;
+        const row = self.ppu.oam_bug_row;
+        if (address < 0xFEA0) {
+            if (row == 0xA0) {
+                var i: usize = 0;
+                while (i < 8) : (i += 1) {
+                    if ((i & 6) != (offset & 6)) {
+                        self.oam[(offset & 0xF8) + i] = self.oam[0x98 + i];
+                    } else {
+                        self.oam[(offset & 0xF8) + i] = @truncate(oam_glitch(
+                            self.oam[(offset & 0xF8) + i],
+                            self.oam[0x9C],
+                            self.oam[0x98 + i],
+                        ));
+                    }
+                }
+            }
+            self.oam[offset] = value;
+            if (row == 0) {
+                self.oam[0] = @truncate(oam_glitch(self.oam[0], self.oam[offset & 0xF8], self.oam[offset & 0xFE]));
+                self.oam[1] = @truncate(oam_glitch(self.oam[1], self.oam[(offset & 0xF8) + 1], self.oam[(offset & 0xFE) | 1]));
+                var i: usize = 2;
+                while (i < 8) : (i += 1) {
+                    self.oam[i] = self.oam[(offset & 0xF8) + i];
+                }
+            }
+        } else if (row == 0) {
+            self.oam[offset & 0x07] = value;
+        }
     }
 };

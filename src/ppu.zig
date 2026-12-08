@@ -136,6 +136,10 @@ pub const Ppu = struct {
     sprite_tile_hi: u8 = 0,
     drawing_penalty: u8 = 0, // startup dots before fetcher begins in Drawing mode
     lcd_just_enabled: bool = false, // true during line 0 after LCD turn-on
+    /// OAM row currently being read by the PPU's sprite scan, in bytes
+    /// (0x08..0xA0), or 0xFF when no OAM scan is active. Used by the DMG
+    /// OAM corruption bug.
+    oam_bug_row: u8 = 0xFF,
     dmg_colors: [4]u32 = DMG_COLORS,
     pub fn init() Ppu {
         return Ppu{};
@@ -156,6 +160,7 @@ pub const Ppu = struct {
         self.stat_irq_line = (self.stat & 0x40 != 0) and (self.stat & 0x04 != 0);
         self.wy_latch = false;
         self.lcd_just_enabled = false;
+        self.oam_bug_row = 0xFF;
     }
     pub fn update_stat_irq(self: *Ppu, bus: *Bus) void {
         self.update_stat_irq_ex(bus, false);
@@ -501,6 +506,15 @@ pub const Ppu = struct {
     }
     fn dot(self: *Ppu, bus: *Bus) void {
         self.cycle_counter += 1;
+        // The DMG OAM bug depends on which OAM row the PPU is currently
+        // accessing. OAM scan walks one sprite pair every 4 dots; the
+        // affected row is one pair ahead of the CPU-visible counter.
+        if (self.mode == .OAMScan) {
+            const idx: u16 = self.cycle_counter / 4;
+            self.oam_bug_row = @intCast(@min((idx + 1) * 8, 0xA0));
+        } else {
+            self.oam_bug_row = 0xFF;
+        }
         switch (self.mode) {
             .OAMScan => {
                 if (self.cycle_counter == 1) {
@@ -574,6 +588,7 @@ pub const Ppu = struct {
                         }
                     } else {
                         self.mode = .OAMScan;
+                        self.oam_bug_row = 8;
                         self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
                         self.update_stat_irq(bus);
                     }
@@ -600,6 +615,7 @@ pub const Ppu = struct {
                     if (self.ly == 0) {
                         // Transition back to OAM scan for line 0
                         self.mode = .OAMScan;
+                        self.oam_bug_row = 8;
                         self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
                         self.update_stat_irq(bus);
                     }

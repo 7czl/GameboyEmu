@@ -512,7 +512,6 @@ pub const CPU = struct {
             0x22 => { // LD (HL+), A
                 var hl = self.get_hl();
                 self.write_tick(bus, hl, self.a);
-                bus.oam_bug_inc_dec(hl);
                 hl +%= 1;
                 self.set_hl(hl);
                 self.pc += 1;
@@ -623,7 +622,6 @@ pub const CPU = struct {
             0x2A => { // LD A, (HL+)
                 var hl = self.get_hl();
                 self.a = self.read_tick(bus, hl);
-                bus.oam_bug_read_inc_dec(hl);
                 hl +%= 1;
                 self.set_hl(hl);
                 self.pc += 1;
@@ -699,7 +697,6 @@ pub const CPU = struct {
             0x32 => { // LD (HL-), A
                 var hl = self.get_hl();
                 self.write_tick(bus, hl, self.a);
-                bus.oam_bug_inc_dec(hl);
                 hl -%= 1;
                 self.set_hl(hl);
                 self.pc += 1;
@@ -789,7 +786,6 @@ pub const CPU = struct {
             0x3A => { //LD A, (HL-)
                 var hl = self.get_hl();
                 self.a = self.read_tick(bus, hl);
-                bus.oam_bug_read_inc_dec(hl);
                 hl -%= 1;
                 self.set_hl(hl);
                 self.pc += 1;
@@ -1957,10 +1953,8 @@ pub const CPU = struct {
                 }
             },
             0xC1 => { // POP BC
-                bus.oam_bug_pop(self.sp);
                 self.c = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
-                bus.oam_bug_pop(self.sp);
                 self.b = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
                 self.pc += 1;
@@ -2005,17 +1999,11 @@ pub const CPU = struct {
                 }
             },
             0xC5 => { // PUSH BC
-                // M2: internal tick — SP decrement triggers write corruption
                 bus.oam_bug_inc_dec(self.sp);
-                self.tick(bus, 4); // explicit internal M-cycle
+                self.tick(bus, 4); // M2: internal cycle
                 self.sp -%= 1;
-                // M3: write high byte. If writing to OAM during mode 2,
-                // the write itself triggers additional write corruption.
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.b);
                 self.sp -%= 1;
-                // M4: write low byte
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.c);
                 self.pc += 1;
                 return 16;
@@ -3961,10 +3949,8 @@ pub const CPU = struct {
                 }
             },
             0xD1 => { // POP DE
-                bus.oam_bug_pop(self.sp);
                 const lo = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
-                bus.oam_bug_pop(self.sp);
                 const hi = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
                 self.e = lo;
@@ -4011,10 +3997,8 @@ pub const CPU = struct {
                 bus.oam_bug_inc_dec(self.sp);
                 self.tick(bus, 4);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.d);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.e);
                 self.pc += 1;
                 return 16;
@@ -4133,10 +4117,8 @@ pub const CPU = struct {
                 return 12;
             },
             0xE1 => { // POP HL
-                bus.oam_bug_pop(self.sp);
                 self.l = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
-                bus.oam_bug_pop(self.sp);
                 self.h = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
                 self.pc += 1;
@@ -4153,10 +4135,8 @@ pub const CPU = struct {
                 bus.oam_bug_inc_dec(self.sp);
                 self.tick(bus, 4);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.h);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.l);
                 self.pc += 1;
                 return 16;
@@ -4254,11 +4234,9 @@ pub const CPU = struct {
                 return 12;
             },
             0xF1 => { // POP AF
-                bus.oam_bug_pop(self.sp);
                 const val = self.read_tick(bus, self.sp);
                 self.f = val & 0xF0; // lower 4 bits of F are always 0
                 self.sp +%= 1;
-                bus.oam_bug_pop(self.sp);
                 self.a = self.read_tick(bus, self.sp);
                 self.sp +%= 1;
                 self.pc += 1;
@@ -4280,10 +4258,8 @@ pub const CPU = struct {
                 bus.oam_bug_inc_dec(self.sp);
                 self.tick(bus, 4);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.a);
                 self.sp -%= 1;
-                bus.oam_bug_inc_dec(self.sp);
                 self.write_tick(bus, self.sp, self.f);
                 self.pc += 1;
                 return 16;
