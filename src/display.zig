@@ -7,14 +7,14 @@ const FB_SIZE = SCREEN_WIDTH * SCREEN_HEIGHT;
 pub const Display = struct {
     // Double buffer: PPU writes to back, SDL reads from front
     buffers: [2][FB_SIZE]u32 = .{
-        .{0xFF_FF_FF_FF} ** FB_SIZE,
-        .{0xFF_FF_FF_FF} ** FB_SIZE,
+        @splat(0xFF_FF_FF_FF),
+        @splat(0xFF_FF_FF_FF),
     },
     back: u1 = 0, // index PPU writes to
     frame_ready: bool = false,
 
     // OSD overlay
-    osd_message: [32]u8 = .{0} ** 32,
+    osd_message: [32]u8 = @splat(0),
     osd_len: u8 = 0,
     osd_frames: u16 = 0, // frames remaining to show
 

@@ -5,6 +5,7 @@ const Mbc = @import("mbc.zig").Mbc;
 const Joypad = @import("joypad.zig").Joypad;
 const Apu = @import("apu.zig").Apu;
 pub const Bus = struct {
+    io: std.Io,
     rom: []const u8,
     boot_rom: []const u8,
     boot_rom_active: bool = true,
@@ -69,9 +70,9 @@ pub const Bus = struct {
         Joypad = 1 << 4,
     };
 
-    pub fn init(rom: []const u8, boot_rom: []const u8, timer_ptr: *Timer, ppu_ptr: *Ppu, joypad_ptr: *Joypad, apu_ptr: *Apu, force_dmg: bool) Bus {
+    pub fn init(io: std.Io, rom: []const u8, boot_rom: []const u8, timer_ptr: *Timer, ppu_ptr: *Ppu, joypad_ptr: *Joypad, apu_ptr: *Apu, force_dmg: bool) Bus {
         const cart_type = if (rom.len > 0x147) rom[0x147] else 0;
-        const mbc = Mbc.from_cartridge_type(cart_type, rom.len);
+        const mbc = Mbc.from_cartridge_type(cart_type, rom.len, std.Io.Clock.real.now(io).toSeconds());
         std.log.info("MBC: cartridge type=0x{X:0>2}, using {s}", .{
             cart_type,
             switch (mbc) {
@@ -91,25 +92,26 @@ pub const Bus = struct {
             std.log.info("CGB mode detected (flag=0x{X:0>2})", .{cgb_flag});
         }
         return Bus{
+            .io = io,
             .rom = rom,
             .boot_rom = boot_rom,
-            .vram = .{ .{0} ** 8192, .{0} ** 8192 },
+            .vram = .{ @splat(0), @splat(0) },
             .vram_bank = 0,
-            .wram = .{.{0} ** 4096} ** 8,
+            .wram = @splat(@as([4096]u8, @splat(0))),
             .wram_bank = 1,
             .timer = timer_ptr,
             .ppu = ppu_ptr,
             .apu = apu_ptr,
             .mbc = mbc,
             .joypad = joypad_ptr,
-            .oam = .{0} ** 160,
-            .io_registers = .{0} ** 128,
-            .hram = .{0} ** 127,
+            .oam = @splat(0),
+            .io_registers = @splat(0),
+            .hram = @splat(0),
             .interrupt_enable_register = 0,
             .interrupt_flag = 0,
             .cgb_mode = cgb_mode,
-            .bg_cram = .{0xFF} ** 64,
-            .obj_cram = .{0xFF} ** 64,
+            .bg_cram = @splat(0xFF),
+            .obj_cram = @splat(0xFF),
             .bg_cram_index = 0,
             .obj_cram_index = 0,
             .double_speed = false,
@@ -130,7 +132,7 @@ pub const Bus = struct {
         // Also blocks OAM 4 dots before scanline boundary (cc >= 452 in HBlank/VBlank)
         // when the next mode will be OAM scan — this is the "early OAM lock".
         if (address >= 0xFE00 and address <= 0xFE9F and self.ppu.enabled) {
-            const mode = @intFromEnum(self.ppu.mode);
+            const mode = @backingInt(self.ppu.mode);
             if (mode == 2 or mode == 3) {
                 return 0xFF;
             }
@@ -268,7 +270,7 @@ pub const Bus = struct {
         // PPU blocks OAM writes during mode 2 (OAM scan) and mode 3 (Drawing)
         // Exception: OAM writes succeed in the last 4 dots of mode 2 (cc >= 76)
         if (address >= 0xFE00 and address <= 0xFE9F and self.ppu.enabled) {
-            const mode = @intFromEnum(self.ppu.mode);
+            const mode = @backingInt(self.ppu.mode);
             if (mode == 3) return;
             if (mode == 2 and self.ppu.cycle_counter < 76) return;
         }
@@ -345,8 +347,8 @@ pub const Bus = struct {
                 // Print serial output when starting internal clock transfer
                 if (sc_val & 0x81 == 0x81) {
                     const char = self.io_registers[0x01];
-                    const stdout_file = std.fs.File.stdout();
-                    stdout_file.writeAll(&[_]u8{char}) catch {};
+                    const stdout_file = std.Io.File.stdout();
+                    stdout_file.writeStreamingAll(self.io, &[_]u8{char}) catch {};
                 }
             },
             0xFF40 => {
@@ -484,7 +486,7 @@ pub const Bus = struct {
     }
 
     pub fn request_interrupt(self: *Bus, interrupt: Interrupt) void {
-        self.interrupt_flag |= @intFromEnum(interrupt);
+        self.interrupt_flag |= @backingInt(interrupt);
     }
 
     fn dma_transfer(self: *Bus, source_prefix: u8) void {

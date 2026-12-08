@@ -2,7 +2,7 @@
 
 A Game Boy (DMG) and Game Boy Color (CGB) emulator written in Zig.
 
-![gbemu](https://img.shields.io/badge/zig-0.14.1+-orange) ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)
+![gbemu](https://img.shields.io/badge/zig-0.17.1+-orange) ![platform](https://img.shields.io/badge/platform-macOS%20%7C%20Linux%20%7C%20Windows-blue)
 
 ## Features
 
@@ -20,7 +20,7 @@ A Game Boy (DMG) and Game Boy Color (CGB) emulator written in Zig.
 
 ## Building
 
-Requires Zig 0.14.1+ and SDL2.
+Requires Zig 0.17.1+ and SDL2.
 
 ```bash
 # Install SDL2 (macOS)

@@ -40,7 +40,7 @@ pub const Apu = struct {
     ch3_position: u8 = 0,
     ch3_sample_buffer: u8 = 0,
     ch3_wave_recently_read: u8 = 0, // countdown: >0 means CH3 recently read wave RAM
-    wave_ram: [16]u8 = .{0} ** 16,
+    wave_ram: [16]u8 = @splat(0),
 
     ch4_enabled: bool = false,
     ch4_dac_enabled: bool = false,
@@ -61,7 +61,7 @@ pub const Apu = struct {
     prev_div_bit: bool = false,
 
     sample_timer: u32 = 0,
-    sample_buffer: [4096]i16 = .{0} ** 4096,
+    sample_buffer: [4096]i16 = @splat(0),
     sample_count: u32 = 0,
 
     pub fn init(cgb_mode: bool) Apu {

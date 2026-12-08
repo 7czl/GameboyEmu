@@ -96,7 +96,7 @@ const StateReader = struct {
 
 /// Save complete emulator state to a byte buffer
 pub fn save(allocator: std.mem.Allocator, cpu: *CPU, bus: *Bus) ?[]u8 {
-    var buf: std.ArrayList(u8) = .{};
+    var buf: std.ArrayList(u8) = .empty;
     var w = StateWriter{ .buf = &buf, .gpa = allocator };
 
     // Header
@@ -372,7 +372,7 @@ fn save_ppu(w: *StateWriter, ppu: *Ppu) void {
     w.write_u8(ppu.ly);
     w.write_u16(ppu.cycle_counter);
     w.write_bool(ppu.enabled);
-    w.write_u8(@intFromEnum(ppu.mode));
+    w.write_u8(@backingInt(ppu.mode));
     w.write_u8(ppu.lcdc);
     w.write_u8(ppu.stat);
     w.write_u8(ppu.scy);
@@ -388,7 +388,7 @@ fn save_ppu(w: *StateWriter, ppu: *Ppu) void {
     w.write_bool(ppu.stat_irq_line);
     w.write_u8(ppu.pixels_pushed);
     w.write_u8(ppu.fetcher_x);
-    w.write_u8(@intFromEnum(ppu.fetcher_state));
+    w.write_u8(@backingInt(ppu.fetcher_state));
     w.write_u8(ppu.fetcher_ticks);
     w.write_u8(ppu.fetch_tile_id);
     w.write_u8(ppu.fetch_tile_lo);
@@ -415,7 +415,7 @@ fn load_ppu(r: *StateReader, ppu: *Ppu) bool {
     ppu.cycle_counter = r.read_u16() orelse return false;
     ppu.enabled = r.read_bool() orelse return false;
     const mode_val = r.read_u8() orelse return false;
-    ppu.mode = @enumFromInt(mode_val);
+    ppu.mode = @fromBackingInt(@intCast(mode_val));
     ppu.lcdc = r.read_u8() orelse return false;
     ppu.stat = r.read_u8() orelse return false;
     ppu.scy = r.read_u8() orelse return false;
@@ -432,7 +432,7 @@ fn load_ppu(r: *StateReader, ppu: *Ppu) bool {
     ppu.pixels_pushed = r.read_u8() orelse return false;
     ppu.fetcher_x = r.read_u8() orelse return false;
     const fs_val = r.read_u8() orelse return false;
-    ppu.fetcher_state = @enumFromInt(fs_val);
+    ppu.fetcher_state = @fromBackingInt(@intCast(fs_val));
     ppu.fetcher_ticks = r.read_u8() orelse return false;
     ppu.fetch_tile_id = r.read_u8() orelse return false;
     ppu.fetch_tile_lo = r.read_u8() orelse return false;

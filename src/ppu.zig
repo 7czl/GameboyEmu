@@ -164,7 +164,7 @@ pub const Ppu = struct {
     /// the OAM source (bit 5) is also checked — this models the hardware
     /// behavior where entering VBlank momentarily asserts the mode 2 line.
     fn update_stat_irq_ex(self: *Ppu, bus: *Bus, vblank_oam_quirk: bool) void {
-        const mode_val = @intFromEnum(self.mode);
+        const mode_val = @backingInt(self.mode);
         var line = false;
         if ((self.stat & 0x08 != 0) and mode_val == 0) line = true;
         if ((self.stat & 0x10 != 0) and mode_val == 1) line = true;
@@ -174,7 +174,7 @@ pub const Ppu = struct {
         self.stat_irq_line = line;
     }
     fn set_mode(self: *Ppu, bus: *Bus) void {
-        self.stat = (self.stat & 0xFC) | @intFromEnum(self.mode);
+        self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
         self.update_stat_irq(bus);
     }
     /// Update LYC coincidence flag only (no IRQ evaluation)
@@ -566,7 +566,7 @@ pub const Ppu = struct {
                         self.mode = .VBlank;
                         // Use vblank_oam_quirk: entering VBlank also asserts the
                         // mode 2 (OAM) STAT source on real hardware.
-                        self.stat = (self.stat & 0xFC) | @intFromEnum(self.mode);
+                        self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
                         self.update_stat_irq_ex(bus, true);
                         bus.request_interrupt(.VBlank);
                         if (self.display) |disp| {
@@ -574,7 +574,7 @@ pub const Ppu = struct {
                         }
                     } else {
                         self.mode = .OAMScan;
-                        self.stat = (self.stat & 0xFC) | @intFromEnum(self.mode);
+                        self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
                         self.update_stat_irq(bus);
                     }
                     // LYC comparison at scanline boundary
@@ -600,7 +600,7 @@ pub const Ppu = struct {
                     if (self.ly == 0) {
                         // Transition back to OAM scan for line 0
                         self.mode = .OAMScan;
-                        self.stat = (self.stat & 0xFC) | @intFromEnum(self.mode);
+                        self.stat = (self.stat & 0xFC) | @backingInt(self.mode);
                         self.update_stat_irq(bus);
                     }
                     // LYC comparison at scanline boundary

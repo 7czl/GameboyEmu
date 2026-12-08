@@ -43,6 +43,26 @@ pub fn build(b: *std.Build) void {
     exe_mod.linkSystemLibrary("SDL2", .{});
     exe_mod.linkSystemLibrary("c", .{});
 
+    // SDL2 is accessed through a translate-c module (Zig 0.17 removed @cImport).
+    const sdl_c = b.addTranslateC(.{
+        .root_source_file = b.path("src/sdl.c"),
+        .target = target,
+        .optimize = optimize,
+    });
+    sdl_c.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
+    sdl_c.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
+    sdl_c.addIncludePath(.{ .cwd_relative = "/usr/include" });
+    exe_mod.addImport("sdl", sdl_c.createModule());
+
+    // Homebrew installs SDL2 outside the default SDK search paths; add the
+    // usual prefixes so `zig build` works without extra flags.
+    if (target.result.os.tag == .macos) {
+        exe_mod.addLibraryPath(.{ .cwd_relative = "/opt/homebrew/lib" });
+        exe_mod.addLibraryPath(.{ .cwd_relative = "/usr/local/lib" });
+        exe_mod.addIncludePath(.{ .cwd_relative = "/opt/homebrew/include" });
+        exe_mod.addIncludePath(.{ .cwd_relative = "/usr/local/include" });
+    }
+
     // Modules can depend on one another using the `std.Build.Module.addImport` function.
     // This is what allows Zig source code to use `@import("foo")` where 'foo' is not a
     // file path. In this case, we set up `exe_mod` to import `lib_mod`.
@@ -85,11 +105,9 @@ pub fn build(b: *std.Build) void {
     // files, this ensures they will be present and in the expected location.
     run_cmd.step.dependOn(b.getInstallStep());
 
-    // This allows the user to pass arguments to the application in the build
-    // command itself, like this: `zig build run -- arg1 arg2 etc`
-    if (b.args) |args| {
-        run_cmd.addArgs(args);
-    }
+    // Forward arguments after `--` to the application, e.g.
+    // `zig build run -- --headless rom.gb`.
+    run_cmd.addPassthruArgs();
 
     // This creates a build step. It will be visible in the `zig build --help` menu,
     // and can be selected like this: `zig build run`

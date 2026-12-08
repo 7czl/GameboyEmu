@@ -21,7 +21,7 @@ pub const RomHeader = packed struct {
         return cgb_flag == 0x80 or cgb_flag == 0xc0;
     }
     pub fn getCartridgeType(self: *const RomHeader) !CatridgeType {
-        return @as(CatridgeType, @enumFromInt(self.cartridge_type));
+        return @as(CatridgeType, @fromBackingInt(@intCast(self.cartridge_type)));
     }
     pub fn getTitle(self: *const RomHeader) []const u8 {
         const max_len: usize = if (self.isCgb()) 11 else 16;

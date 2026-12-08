@@ -19,12 +19,12 @@ pub const Mbc = union(MbcType) {
     mbc5: Mbc5,
 
     /// Detect MBC type from cartridge type byte at ROM offset 0x147
-    pub fn from_cartridge_type(cart_type: u8, rom_size: usize) Mbc {
+    pub fn from_cartridge_type(cart_type: u8, rom_size: usize, now_ts: i64) Mbc {
         return switch (cart_type) {
             0x00, 0x08, 0x09 => .{ .none = NoMbc.init() },
             0x01, 0x02, 0x03 => .{ .mbc1 = Mbc1.init(rom_size) },
             0x05, 0x06 => .{ .mbc2 = Mbc2.init(rom_size) },
-            0x0F, 0x10, 0x11, 0x12, 0x13 => .{ .mbc3 = Mbc3.init(rom_size) },
+            0x0F, 0x10, 0x11, 0x12, 0x13 => .{ .mbc3 = Mbc3.init(rom_size, now_ts) },
             0x19, 0x1A, 0x1B, 0x1C, 0x1D, 0x1E => .{ .mbc5 = Mbc5.init(rom_size) },
             else => {
                 std.log.warn("Unknown cartridge type 0x{X:0>2}, falling back to NoMbc", .{cart_type});
@@ -104,7 +104,7 @@ pub const Mbc = union(MbcType) {
     }
 
     /// Load RAM data from a save file
-    pub fn load_ram_data(self: *Mbc, data: []const u8) void {
+    pub fn load_ram_data(self: *Mbc, data: []const u8, now_ts: i64) void {
         switch (self.*) {
             .none => {},
             .mbc1 => |*m| {
@@ -120,7 +120,7 @@ pub const Mbc = union(MbcType) {
                 @memcpy(m.ram[0..ram_len], data[0..ram_len]);
                 // Load RTC state appended after RAM (48 bytes)
                 if (data.len >= m.ram.len + 48) {
-                    m.load_rtc_save_data(data[m.ram.len .. m.ram.len + 48]);
+                    m.load_rtc_save_data(data[m.ram.len .. m.ram.len + 48], now_ts);
                 }
             },
             .mbc5 => |*m| {
@@ -147,10 +147,10 @@ pub const Mbc = union(MbcType) {
     }
 
     /// Get save data including RTC state for MBC3
-    pub fn get_save_data_with_rtc(self: *Mbc, allocator: std.mem.Allocator) ?[]u8 {
+    pub fn get_save_data_with_rtc(self: *Mbc, allocator: std.mem.Allocator, now_ts: i64) ?[]u8 {
         return switch (self.*) {
             .mbc3 => |*m| {
-                const rtc_data = m.get_rtc_save_data();
+                const rtc_data = m.get_rtc_save_data(now_ts);
                 const total = m.ram.len + 48;
                 const buf = allocator.alloc(u8, total) catch return null;
                 @memcpy(buf[0..m.ram.len], &m.ram);
@@ -186,7 +186,7 @@ const Mbc1 = struct {
     banking_mode: u1 = 0, // 0 = ROM mode, 1 = RAM mode
     rom_bank_count: u16,
     multicart: bool = false, // true for multicart ROMs (1MB MBC1)
-    ram: [4 * 8192]u8 = .{0} ** (4 * 8192), // 4 banks × 8KB
+    ram: [4 * 8192]u8 = @splat(0), // 4 banks × 8KB
 
     pub fn init(rom_size: usize) Mbc1 {
         const bank_count: u16 = @intCast(@max(2, rom_size / 0x4000));
@@ -288,7 +288,7 @@ const Mbc2 = struct {
     rom_bank: u8 = 1,
     ram_enabled: bool = false,
     rom_bank_count: u16,
-    ram: [512]u8 = .{0} ** 512, // 512 × 4-bit (only lower nibble used)
+    ram: [512]u8 = @splat(0), // 512 × 4-bit (only lower nibble used)
 
     pub fn init(rom_size: usize) Mbc2 {
         const bank_count: u16 = @intCast(@max(2, rom_size / 0x4000));
@@ -348,7 +348,7 @@ const Mbc3 = struct {
     ram_bank: u8 = 0,
     ram_enabled: bool = false,
     rom_bank_count: u16,
-    ram: [4 * 8192]u8 = .{0} ** (4 * 8192),
+    ram: [4 * 8192]u8 = @splat(0),
 
     // RTC live registers (ticking)
     rtc_s: u8 = 0,
@@ -375,9 +375,9 @@ const Mbc3 = struct {
 
     const CYCLES_PER_SECOND: u32 = 4194304;
 
-    pub fn init(rom_size: usize) Mbc3 {
+    pub fn init(rom_size: usize, now_ts: i64) Mbc3 {
         const bank_count: u16 = @intCast(@max(2, rom_size / 0x4000));
-        return Mbc3{ .rom_bank_count = bank_count, .rtc_timestamp = std.time.timestamp() };
+        return Mbc3{ .rom_bank_count = bank_count, .rtc_timestamp = now_ts };
     }
 
     /// Advance RTC by the given number of T-cycles
@@ -515,8 +515,8 @@ const Mbc3 = struct {
 
     /// Get RTC state as 48 bytes for save file (compatible with VBA/BGB format)
     /// Format: 5 × u32 current regs + 5 × u32 latched regs + i64 timestamp
-    pub fn get_rtc_save_data(self: *Mbc3) [48]u8 {
-        var buf: [48]u8 = .{0} ** 48;
+    pub fn get_rtc_save_data(self: *Mbc3, now_ts: i64) [48]u8 {
+        var buf: [48]u8 = @splat(0);
         // Current registers (little-endian u32 each)
         std.mem.writeInt(u32, buf[0..4], self.rtc_s, .little);
         std.mem.writeInt(u32, buf[4..8], self.rtc_m, .little);
@@ -530,13 +530,13 @@ const Mbc3 = struct {
         std.mem.writeInt(u32, buf[32..36], self.latched_dl, .little);
         std.mem.writeInt(u32, buf[36..40], self.latched_dh, .little);
         // Unix timestamp
-        const ts: i64 = std.time.timestamp();
+        const ts: i64 = now_ts;
         std.mem.writeInt(i64, buf[40..48], ts, .little);
         return buf;
     }
 
     /// Load RTC state from save file data and advance by elapsed real time
-    pub fn load_rtc_save_data(self: *Mbc3, data: []const u8) void {
+    pub fn load_rtc_save_data(self: *Mbc3, data: []const u8, now_ts: i64) void {
         if (data.len < 48) return;
         self.rtc_s = @truncate(std.mem.readInt(u32, data[0..4], .little));
         self.rtc_m = @truncate(std.mem.readInt(u32, data[4..8], .little));
@@ -550,7 +550,7 @@ const Mbc3 = struct {
         self.latched_dh = @truncate(std.mem.readInt(u32, data[36..40], .little));
         const saved_ts = std.mem.readInt(i64, data[40..48], .little);
         // Advance RTC by elapsed real-world time since save
-        const now = std.time.timestamp();
+        const now = now_ts;
         if (now > saved_ts) {
             const elapsed: u64 = @intCast(now - saved_ts);
             self.advance_rtc_seconds(elapsed);
@@ -568,7 +568,7 @@ const Mbc5 = struct {
     ram_bank: u8 = 0,
     ram_enabled: bool = false,
     rom_bank_count: u16,
-    ram: [16 * 8192]u8 = .{0} ** (16 * 8192), // 16 banks × 8KB
+    ram: [16 * 8192]u8 = @splat(0), // 16 banks × 8KB
 
     pub fn init(rom_size: usize) Mbc5 {
         const bank_count: u16 = @intCast(@max(2, rom_size / 0x4000));

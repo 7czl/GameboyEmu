@@ -10,9 +10,7 @@ const Apu = @import("apu.zig").Apu;
 const Mbc = @import("mbc.zig").Mbc;
 const savestate = @import("savestate.zig");
 const posix = std.posix;
-const c = @cImport({
-    @cInclude("SDL.h");
-});
+const c = @import("sdl");
 
 const SCALE: c_int = 3;
 
@@ -111,13 +109,11 @@ const SdlContext = struct {
     }
 };
 
-pub fn main() !void {
+pub fn main(init: std.process.Init) !void {
     std.log.info("Starting GameBoy emulator..", .{});
-    var gpa = std.heap.GeneralPurposeAllocator(.{}){};
-    const allocator = gpa.allocator();
-    defer _ = gpa.deinit();
-    const args = try std.process.argsAlloc(allocator);
-    defer std.process.argsFree(allocator, args);
+    const allocator = init.gpa;
+    const io = init.io;
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
 
     // Parse arguments
     var rom_path: ?[]const u8 = null;
@@ -148,7 +144,7 @@ pub fn main() !void {
     // Headless mode - no SDL needed
     if (headless) {
         const actual_rom_path = rom_path orelse "roms/tetris.gb";
-        try run_headless_rom(allocator, actual_rom_path, boot_rom_path, max_cycles, force_dmg);
+        try run_headless_rom(io, allocator, actual_rom_path, boot_rom_path, max_cycles, force_dmg);
         return;
     }
 
@@ -183,7 +179,7 @@ pub fn main() !void {
 
     // Main emulator loop with hot-reload support
     while (true) {
-        const result = try run_single_rom(&sdl, allocator, current_rom_path, boot_rom_path, force_dmg);
+        const result = try run_single_rom(io, &sdl, allocator, current_rom_path, boot_rom_path, force_dmg);
         if (result) |new_path| {
             if (rom_path_owned) allocator.free(current_rom_path);
             current_rom_path = new_path;
@@ -197,27 +193,29 @@ pub fn main() !void {
 }
 
 /// Run emulator for a single ROM with existing SDL context
-fn run_single_rom(sdl: *SdlContext, allocator: std.mem.Allocator, actual_rom_path: []const u8, boot_rom_path: []const u8, force_dmg: bool) !?[]u8 {
+fn run_single_rom(io: std.Io, sdl: *SdlContext, allocator: std.mem.Allocator, actual_rom_path: []const u8, boot_rom_path: []const u8, force_dmg: bool) !?[]u8 {
     std.log.info("Loading ROM from: {s}", .{actual_rom_path});
 
-    var file = try std.fs.cwd().openFile(actual_rom_path, .{ .mode = .read_only });
-    defer file.close();
-    const file_size = try file.getEndPos();
+    var file = try std.Io.Dir.cwd().openFile(io, actual_rom_path, .{ .mode = .read_only });
+    defer file.close(io);
+    const file_size = try file.length(io);
     const fd = file.handle;
 
-    const map_ptr = try std.posix.mmap(null, file_size, posix.PROT.READ, .{ .TYPE = .SHARED }, fd, 0);
+    const map_ptr = try std.posix.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
     const rom_bytes = std.mem.sliceAsBytes(map_ptr);
     defer posix.munmap(rom_bytes);
 
     // Load boot ROM (optional)
-    const boot_rom_result = std.fs.cwd().openFile(boot_rom_path, .{ .mode = .read_only });
+    const boot_rom_result = std.Io.Dir.cwd().openFile(io, boot_rom_path, .{ .mode = .read_only });
     var boot_rom_bytes: []u8 = undefined;
     var boot_rom_allocated = false;
     var skip_boot_rom = false;
     if (boot_rom_result) |boot_file| {
-        boot_rom_bytes = try boot_file.readToEndAlloc(allocator, 256);
+        var boot_buf: [512]u8 = undefined;
+        var boot_reader = boot_file.reader(io, &boot_buf);
+        boot_rom_bytes = try boot_reader.interface.allocRemaining(allocator, .limited(256));
         boot_rom_allocated = true;
-        boot_file.close();
+        boot_file.close(io);
     } else |_| {
         std.log.warn("Boot ROM not found, starting at 0x0100", .{});
         boot_rom_bytes = try allocator.alloc(u8, 256);
@@ -234,7 +232,7 @@ fn run_single_rom(sdl: *SdlContext, allocator: std.mem.Allocator, actual_rom_pat
     var timer = Timer.init();
     var joypad = Joypad.init();
     var apu = Apu.init(!force_dmg and rom_bytes.len > 0x143 and (rom_bytes[0x143] == 0x80 or rom_bytes[0x143] == 0xC0));
-    var bus = Bus.init(rom_bytes, boot_rom_bytes, &timer, &ppu, &joypad, &apu, force_dmg);
+    var bus = Bus.init(io, rom_bytes, boot_rom_bytes, &timer, &ppu, &joypad, &apu, force_dmg);
     var cpu = Cpu.init();
 
     // Determine save file path and load if battery-backed
@@ -272,12 +270,14 @@ fn run_single_rom(sdl: *SdlContext, allocator: std.mem.Allocator, actual_rom_pat
 
             const sav_path = sav_path_buf[0..sav_path_len];
             std.log.info("Save file path: {s}", .{sav_path});
-            if (std.fs.cwd().openFile(sav_path, .{ .mode = .read_only })) |sav_file| {
-                defer sav_file.close();
-                const sav_data = sav_file.readToEndAlloc(allocator, 128 * 1024) catch null;
+            if (std.Io.Dir.cwd().openFile(io, sav_path, .{ .mode = .read_only })) |sav_file| {
+                defer sav_file.close(io);
+                var sav_buf: [4096]u8 = undefined;
+                var sav_reader = sav_file.reader(io, &sav_buf);
+                const sav_data = sav_reader.interface.allocRemaining(allocator, .limited(128 * 1024)) catch null;
                 if (sav_data) |data| {
                     defer allocator.free(data);
-                    bus.mbc.load_ram_data(data);
+                    bus.mbc.load_ram_data(data, std.Io.Clock.real.now(io).toSeconds());
                     std.log.info("Loaded save from: {s}", .{sav_path});
                 }
             } else |_| {
@@ -335,37 +335,37 @@ fn run_single_rom(sdl: *SdlContext, allocator: std.mem.Allocator, actual_rom_pat
     const rom_title: [:0]const u8 = if (rom_title_len > 0) rom_title_buf[0..rom_title_len :0] else "gbemu";
 
     // Run SDL loop
-    const result = try run_sdl_loop(sdl, &cpu, &bus, &display, &joypad, allocator, if (battery and sav_path_len > 0) sav_path_buf[0..sav_path_len] else null, if (state_base_len > 0) state_base_buf[0..state_base_len] else null, rom_title);
+    const result = try run_sdl_loop(io, sdl, &cpu, &bus, &display, &joypad, allocator, if (battery and sav_path_len > 0) sav_path_buf[0..sav_path_len] else null, if (state_base_len > 0) state_base_buf[0..state_base_len] else null, rom_title);
 
     if (result) |new_path| {
         // Save current ROM's battery RAM before switching
         if (battery and sav_path_len > 0) {
-            save_battery_ram(&bus, allocator, sav_path_buf[0..sav_path_len]);
+            save_battery_ram(io, &bus, allocator, sav_path_buf[0..sav_path_len]);
         }
         return new_path;
     }
 
     // Save battery-backed RAM on exit
     if (battery and sav_path_len > 0) {
-        save_battery_ram(&bus, allocator, sav_path_buf[0..sav_path_len]);
+        save_battery_ram(io, &bus, allocator, sav_path_buf[0..sav_path_len]);
     }
     return null;
 }
 
-fn save_battery_ram(bus: *Bus, allocator: std.mem.Allocator, sav_path: []const u8) void {
+fn save_battery_ram(io: std.Io, bus: *Bus, allocator: std.mem.Allocator, sav_path: []const u8) void {
     if (bus.mbc.has_rtc()) {
-        if (bus.mbc.get_save_data_with_rtc(allocator)) |save_data| {
+        if (bus.mbc.get_save_data_with_rtc(allocator, std.Io.Clock.real.now(io).toSeconds())) |save_data| {
             defer allocator.free(save_data);
-            if (std.fs.cwd().createFile(sav_path, .{})) |f| {
-                defer f.close();
-                f.writeAll(save_data) catch {};
+            if (std.Io.Dir.cwd().createFile(io, sav_path, .{})) |f| {
+                defer f.close(io);
+                f.writeStreamingAll(io, save_data) catch {};
                 std.log.info("Saved to: {s} (with RTC)", .{sav_path});
             } else |_| {}
         }
     } else if (bus.mbc.get_ram_data()) |ram_data| {
-        if (std.fs.cwd().createFile(sav_path, .{})) |f| {
-            defer f.close();
-            f.writeAll(ram_data) catch {};
+        if (std.Io.Dir.cwd().createFile(io, sav_path, .{})) |f| {
+            defer f.close(io);
+            f.writeStreamingAll(io, ram_data) catch {};
             std.log.info("Saved to: {s}", .{sav_path});
         } else |_| {}
     }
@@ -431,27 +431,29 @@ fn init_post_boot_state(cpu: *Cpu, bus: *Bus, timer: *Timer, ppu: *Ppu) void {
 }
 
 /// Headless mode for a single ROM
-fn run_headless_rom(allocator: std.mem.Allocator, actual_rom_path: []const u8, boot_rom_path: []const u8, max_cycles: u64, force_dmg: bool) !void {
+fn run_headless_rom(io: std.Io, allocator: std.mem.Allocator, actual_rom_path: []const u8, boot_rom_path: []const u8, max_cycles: u64, force_dmg: bool) !void {
     std.log.info("Loading ROM from: {s}", .{actual_rom_path});
     std.log.info("Running in headless mode", .{});
 
-    var file = try std.fs.cwd().openFile(actual_rom_path, .{ .mode = .read_only });
-    defer file.close();
-    const file_size = try file.getEndPos();
+    var file = try std.Io.Dir.cwd().openFile(io, actual_rom_path, .{ .mode = .read_only });
+    defer file.close(io);
+    const file_size = try file.length(io);
     const fd = file.handle;
 
-    const map_ptr = try std.posix.mmap(null, file_size, posix.PROT.READ, .{ .TYPE = .SHARED }, fd, 0);
+    const map_ptr = try std.posix.mmap(null, file_size, .{ .READ = true }, .{ .TYPE = .SHARED }, fd, 0);
     const rom_bytes = std.mem.sliceAsBytes(map_ptr);
     defer posix.munmap(rom_bytes);
 
-    const boot_rom_result = std.fs.cwd().openFile(boot_rom_path, .{ .mode = .read_only });
+    const boot_rom_result = std.Io.Dir.cwd().openFile(io, boot_rom_path, .{ .mode = .read_only });
     var boot_rom_bytes: []u8 = undefined;
     var boot_rom_allocated = false;
     var skip_boot_rom = false;
     if (boot_rom_result) |boot_file| {
-        boot_rom_bytes = try boot_file.readToEndAlloc(allocator, 256);
+        var boot_buf: [512]u8 = undefined;
+        var boot_reader = boot_file.reader(io, &boot_buf);
+        boot_rom_bytes = try boot_reader.interface.allocRemaining(allocator, .limited(256));
         boot_rom_allocated = true;
-        boot_file.close();
+        boot_file.close(io);
     } else |_| {
         std.log.warn("Boot ROM not found, starting at 0x0100", .{});
         boot_rom_bytes = try allocator.alloc(u8, 256);
@@ -467,20 +469,20 @@ fn run_headless_rom(allocator: std.mem.Allocator, actual_rom_path: []const u8, b
     var timer = Timer.init();
     var joypad = Joypad.init();
     var apu = Apu.init(!force_dmg and rom_bytes.len > 0x143 and (rom_bytes[0x143] == 0x80 or rom_bytes[0x143] == 0xC0));
-    var bus = Bus.init(rom_bytes, boot_rom_bytes, &timer, &ppu, &joypad, &apu, force_dmg);
+    var bus = Bus.init(io, rom_bytes, boot_rom_bytes, &timer, &ppu, &joypad, &apu, force_dmg);
     var cpu = Cpu.init();
 
     if (skip_boot_rom) {
         init_post_boot_state(&cpu, &bus, &timer, &ppu);
     }
 
-    run_headless(&cpu, &bus, max_cycles);
+    run_headless(io, &cpu, &bus, max_cycles);
 }
 
-fn run_headless(cpu: *Cpu, bus: *Bus, max_cycles: u64) void {
+fn run_headless(io: std.Io, cpu: *Cpu, bus: *Bus, max_cycles: u64) void {
     std.log.info("--- start emulation loop (headless) ---", .{});
 
-    const start_ns = std.time.nanoTimestamp();
+    const start_ns = std.Io.Clock.awake.now(io).toNanoseconds();
     var last_check: u64 = 0;
     var mooneye_detected = false;
     while (max_cycles == 0 or cpu.cycles < max_cycles) {
@@ -489,7 +491,7 @@ fn run_headless(cpu: *Cpu, bus: *Bus, max_cycles: u64) void {
         // Check for Mooneye LD B, B breakpoint
         if (cpu.debug_breakpoint) {
             cpu.debug_breakpoint = false;
-            if (check_mooneye_result(cpu)) {
+            if (check_mooneye_result(io, cpu)) {
                 mooneye_detected = true;
                 break;
             }
@@ -497,15 +499,15 @@ fn run_headless(cpu: *Cpu, bus: *Bus, max_cycles: u64) void {
 
         if (!mooneye_detected and max_cycles != 0 and cpu.cycles - last_check >= 70224) {
             last_check = cpu.cycles;
-            if (check_memory_output(bus)) break;
+            if (check_memory_output(io, bus)) break;
         }
     }
 
     if (!mooneye_detected) {
-        _ = check_memory_output(bus);
+        _ = check_memory_output(io, bus);
     }
 
-    const end_ns = std.time.nanoTimestamp();
+    const end_ns = std.Io.Clock.awake.now(io).toNanoseconds();
     const elapsed_ns: u64 = @intCast(end_ns - start_ns);
     const elapsed_ms = elapsed_ns / 1_000_000;
     const cycles = cpu.cycles;
@@ -521,45 +523,45 @@ fn run_headless(cpu: *Cpu, bus: *Bus, max_cycles: u64) void {
 }
 
 /// Check Mooneye test result: pass = B/C/D/E/H/L == 3/5/8/13/21/34
-fn check_mooneye_result(cpu: *Cpu) bool {
-    const stdout_file = std.fs.File.stdout();
+fn check_mooneye_result(io: std.Io, cpu: *Cpu) bool {
+    const stdout_file = std.Io.File.stdout();
     if (cpu.b == 3 and cpu.c == 5 and cpu.d == 8 and cpu.e == 13 and cpu.h == 21 and cpu.l == 34) {
-        stdout_file.writeAll("\nMooneye test: PASSED\n") catch {};
+        stdout_file.writeStreamingAll(io, "\nMooneye test: PASSED\n") catch {};
         return true;
     } else if (cpu.b == 0x42 and cpu.c == 0x42 and cpu.d == 0x42 and cpu.e == 0x42 and cpu.h == 0x42 and cpu.l == 0x42) {
-        stdout_file.writeAll("\nMooneye test: FAILED\n") catch {};
-        stdout_file.writeAll("  B=0x42 C=0x42 D=0x42 E=0x42 H=0x42 L=0x42\n") catch {};
+        stdout_file.writeStreamingAll(io, "\nMooneye test: FAILED\n") catch {};
+        stdout_file.writeStreamingAll(io, "  B=0x42 C=0x42 D=0x42 E=0x42 H=0x42 L=0x42\n") catch {};
         return true;
     }
     return false;
 }
 
-fn check_memory_output(bus: *Bus) bool {
+fn check_memory_output(io: std.Io, bus: *Bus) bool {
     const sig1 = bus.read(0xA001);
     const sig2 = bus.read(0xA002);
     const sig3 = bus.read(0xA003);
     if (sig1 == 0xDE and sig2 == 0xB0 and sig3 == 0x61) {
         const status = bus.read(0xA000);
         if (status == 0x80) return false;
-        const stdout_file = std.fs.File.stdout();
-        stdout_file.writeAll("\n[Memory output] Status: 0x") catch {};
+        const stdout_file = std.Io.File.stdout();
+        stdout_file.writeStreamingAll(io, "\n[Memory output] Status: 0x") catch {};
         const hex_chars = "0123456789ABCDEF";
-        stdout_file.writeAll(&[_]u8{ hex_chars[status >> 4], hex_chars[status & 0x0F] }) catch {};
-        stdout_file.writeAll("\n") catch {};
+        stdout_file.writeStreamingAll(io, &[_]u8{ hex_chars[status >> 4], hex_chars[status & 0x0F] }) catch {};
+        stdout_file.writeStreamingAll(io, "\n") catch {};
         var addr: u16 = 0xA004;
         while (addr < 0xC000) : (addr += 1) {
             const ch = bus.read(addr);
             if (ch == 0) break;
-            stdout_file.writeAll(&[_]u8{ch}) catch {};
+            stdout_file.writeStreamingAll(io, &[_]u8{ch}) catch {};
         }
-        stdout_file.writeAll("\n") catch {};
+        stdout_file.writeStreamingAll(io, "\n") catch {};
         return true;
     }
     return false;
 }
 
 /// SDL main loop - returns new ROM path for hot-reload, or null for exit
-fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypad: *Joypad, allocator: std.mem.Allocator, sav_path: ?[]const u8, state_base: ?[]const u8, rom_title: [:0]const u8) !?[]u8 {
+fn run_sdl_loop(io: std.Io, sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypad: *Joypad, allocator: std.mem.Allocator, sav_path: ?[]const u8, state_base: ?[]const u8, rom_title: [:0]const u8) !?[]u8 {
     std.log.info("--- start emulation loop ---", .{});
 
     const cycles_per_frame: u32 = 70224;
@@ -576,9 +578,9 @@ fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypa
     var state_slot: u8 = 0;
     var volume: u8 = 100;
     var palette_idx: u8 = 0;
-    var fps_timer = std.time.nanoTimestamp();
+    var fps_timer = std.Io.Clock.awake.now(io);
     var fps_frames: u32 = 0;
-    var title_buf: [128]u8 = .{0} ** 128;
+    var title_buf: [128]u8 = @splat(0);
 
     var slot_path_buf: [520]u8 = undefined;
     const build_slot_path = struct {
@@ -606,9 +608,9 @@ fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypa
                         if (build_slot_path(state_base, state_slot, &slot_path_buf)) |sp| {
                             if (savestate.save(allocator, cpu, bus)) |data| {
                                 defer allocator.free(data);
-                                if (std.fs.cwd().createFile(sp, .{})) |f| {
-                                    defer f.close();
-                                    f.writeAll(data) catch {};
+                                if (std.Io.Dir.cwd().createFile(io, sp, .{})) |f| {
+                                    defer f.close(io);
+                                    f.writeStreamingAll(io, data) catch {};
                                     std.log.info("State saved to: {s}", .{sp});
                                     display.show_osd("STATE SAVED", osd_duration);
                                 } else |_| {}
@@ -617,9 +619,11 @@ fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypa
                     }
                     if (sym == c.SDLK_F8) {
                         if (build_slot_path(state_base, state_slot, &slot_path_buf)) |sp| {
-                            if (std.fs.cwd().openFile(sp, .{ .mode = .read_only })) |f| {
-                                defer f.close();
-                                if (f.readToEndAlloc(allocator, 4 * 1024 * 1024)) |data| {
+                            if (std.Io.Dir.cwd().openFile(io, sp, .{ .mode = .read_only })) |f| {
+                                defer f.close(io);
+                                var state_buf: [4096]u8 = undefined;
+                                var state_reader = f.reader(io, &state_buf);
+                                if (state_reader.interface.allocRemaining(allocator, .limited(4 * 1024 * 1024))) |data| {
                                     defer allocator.free(data);
                                     if (savestate.load(data, cpu, bus)) {
                                         std.log.info("State loaded from: {s}", .{sp});
@@ -759,7 +763,7 @@ fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypa
                     std.log.info("ROM dropped: {s}", .{file_path});
 
                     if (sav_path) |path| {
-                        save_battery_ram(bus, allocator, path);
+                        save_battery_ram(io, bus, allocator, path);
                     }
 
                     const new_path = allocator.dupe(u8, file_path) catch {
@@ -886,15 +890,15 @@ fn run_sdl_loop(sdl: *SdlContext, cpu: *Cpu, bus: *Bus, display: *Display, joypa
             frame_count = 0;
             bus.ram_dirty = false;
             if (sav_path) |path| {
-                save_battery_ram(bus, allocator, path);
+                save_battery_ram(io, bus, allocator, path);
             }
         } else if (!bus.ram_dirty and frame_count >= save_interval) {
             frame_count = 0;
         }
 
         fps_frames += 1;
-        const now_ns = std.time.nanoTimestamp();
-        const elapsed_ns = now_ns - fps_timer;
+        const now_ns = std.Io.Clock.awake.now(io);
+        const elapsed_ns = fps_timer.durationTo(now_ns).nanoseconds;
         if (elapsed_ns >= 1_000_000_000) {
             const elapsed_u64: u64 = @intCast(elapsed_ns);
             const fps = @as(u64, fps_frames) * 1_000_000_000 / elapsed_u64;
